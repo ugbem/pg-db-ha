@@ -1,0 +1,141 @@
+---
+cluster_name: pg-ha-prod
+pg_version: 18
+
+# Network
+# Built dynamically from inventory node_ip values.
+# Uses /32 per host, which is safer than assuming every node is in the same /24.
+cluster_private_cidrs: >-
+  {{
+    (
+      (groups.get('postgres_nodes', []) | map('extract', hostvars, 'node_ip') | list)
+      +
+      (groups.get('lb_nodes', []) | map('extract', hostvars, 'node_ip') | list)
+    )
+    | unique
+    | map('regex_replace', '$', '/32')
+    | list
+  }}
+
+# PGDG repo. Leave empty to use ansible_distribution_release.
+# Examples: jammy, noble, bookworm, trixie, resolute.
+pgdg_codename_override: ""
+
+# PostgreSQL / Patroni
+pg_port: 5432
+patroni_rest_port: 8008
+patroni_scope: "{{ cluster_name }}"
+patroni_namespace: "/service/"
+patroni_venv_path: "/opt/patroni/venv"
+patroni_pip_packages:
+  - "patroni[psycopg3,etcd3]==4.1.2"
+
+pg_data_dir: "/var/lib/postgresql/{{ pg_version }}/main"
+pg_bin_dir: "/usr/lib/postgresql/{{ pg_version }}/bin"
+
+# Safe by default: do not take over existing pg main unless explicitly allowed.
+pg_allow_existing_data_dir: false
+pg_allow_drop_debian_main_cluster: false
+
+# HA behavior
+patroni_ttl: 30
+patroni_loop_wait: 10
+patroni_retry_timeout: 10
+patroni_maximum_lag_on_failover: 1048576
+patroni_synchronous_mode: true
+patroni_synchronous_mode_strict: false
+patroni_synchronous_node_count: 1
+patroni_restart_on_config_change: true
+
+# PostgreSQL tuning baseline; override per environment.
+pg_max_connections: 500
+pg_shared_buffers: "4GB"
+pg_effective_cache_size: "12GB"
+pg_maintenance_work_mem: "1GB"
+pg_work_mem: "16MB"
+pg_wal_keep_size: "4GB"
+pg_max_wal_size: "16GB"
+pg_min_wal_size: "2GB"
+pg_checkpoint_timeout: "15min"
+pg_random_page_cost: "1.1"
+pg_effective_io_concurrency: 200
+pg_password_encryption: "scram-sha-256"
+pg_databases_encoding: "UTF8"
+pg_databases_locale: "C.UTF-8"
+
+# PostgreSQL TLS placeholders. Put real certs on nodes before enabling.
+pg_ssl: false
+pg_ssl_cert_file: "/etc/ssl/certs/ssl-cert-snakeoil.pem"
+pg_ssl_key_file: "/etc/ssl/private/ssl-cert-snakeoil.key"
+
+# etcd
+etcd_initial_cluster_state: "new"
+etcd_initial_cluster_token: "{{ cluster_name }}-etcd"
+etcd_data_dir: "/var/lib/etcd"
+etcd_client_port: 2379
+etcd_peer_port: 2380
+etcd_enable_tls: false
+etcd_ca_file: "/etc/etcd/pki/ca.crt"
+etcd_cert_file: "/etc/etcd/pki/server.crt"
+etcd_key_file: "/etc/etcd/pki/server.key"
+etcd_peer_cert_file: "/etc/etcd/pki/peer.crt"
+etcd_peer_key_file: "/etc/etcd/pki/peer.key"
+
+# Users. scripts/run-site.sh prompts/generates these vault_* values.
+pg_superuser_name: "postgres"
+pg_superuser_password: "{{ vault_pg_superuser_password | default('__CHANGE_ME__') }}"
+
+pg_replication_user: "replicator"
+pg_replication_password: "{{ vault_pg_replication_password | default('__CHANGE_ME__') }}"
+
+pg_rewind_user: "rewind_user"
+pg_rewind_password: "{{ vault_pg_rewind_password | default('__CHANGE_ME__') }}"
+
+pg_admin_user: "{{ vault_pg_admin_user | default('pgadmin') }}"
+pg_admin_password: "{{ vault_pg_admin_password | default('__CHANGE_ME__') }}"
+
+pg_app_database: "{{ vault_pg_app_database | default('appdb') }}"
+pg_app_schema: "app"
+pg_app_user: "{{ vault_pg_app_user | default('app_user') }}"
+pg_app_password: "{{ vault_pg_app_password | default('__CHANGE_ME__') }}"
+
+pg_devops_user: "{{ vault_pg_devops_user | default('devops') }}"
+pg_devops_password: "{{ vault_pg_devops_password | default('__CHANGE_ME__') }}"
+
+pgbouncer_auth_user: "pgbouncer_auth"
+pgbouncer_auth_password: "{{ vault_pgbouncer_auth_password | default('__CHANGE_ME__') }}"
+
+# HAProxy
+haproxy_bind_address: "0.0.0.0"
+haproxy_write_port: 5000
+haproxy_read_port: 5001
+haproxy_stats_bind_address: "127.0.0.1"
+haproxy_stats_port: 7000
+haproxy_stats_user: "admin"
+haproxy_stats_password: "{{ vault_haproxy_stats_password | default('__CHANGE_ME__') }}"
+haproxy_maxconn: 20000
+
+# PgBouncer
+pgbouncer_listen_addr: "0.0.0.0"
+pgbouncer_listen_port: 6432
+pgbouncer_pool_mode: "transaction"
+pgbouncer_max_client_conn: 10000
+pgbouncer_default_pool_size: 100
+pgbouncer_min_pool_size: 20
+pgbouncer_reserve_pool_size: 20
+pgbouncer_server_reset_query: "DISCARD ALL"
+pgbouncer_ignore_startup_parameters: "extra_float_digits,options,application_name"
+
+# Keepalived VIP
+keepalived_virtual_ip: "10.30.10.10"
+keepalived_virtual_ip_cidr: 24
+keepalived_virtual_router_id: 51
+keepalived_auth_pass: "{{ vault_keepalived_auth_pass | default('__CHANGE_ME__') }}"
+keepalived_nopreempt: false
+allow_lb_on_postgres_nodes: false
+
+# Monitoring
+node_exporter_enabled: true
+postgres_exporter_enabled: true
+postgres_exporter_listen_address: "0.0.0.0"
+postgres_exporter_listen_port: 9187

@@ -1,0 +1,56 @@
+global
+  log /dev/log local0
+  log /dev/log local1 notice
+  chroot /var/lib/haproxy
+  stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+  stats timeout 30s
+  user haproxy
+  group haproxy
+  daemon
+  maxconn {{ haproxy_maxconn }}
+
+defaults
+  log global
+  mode tcp
+  option tcplog
+  option dontlognull
+  timeout connect 5s
+  timeout client  1h
+  timeout server  1h
+  timeout check   5s
+  retries 3
+
+listen stats
+  bind {{ haproxy_stats_bind_address }}:{{ haproxy_stats_port }}
+  mode http
+  stats enable
+  stats uri /haproxy?stats
+  stats refresh 10s
+  stats auth {{ haproxy_stats_user }}:{{ haproxy_stats_password }}
+
+frontend pg_write
+  bind {{ haproxy_bind_address }}:{{ haproxy_write_port }}
+  default_backend pg_primary
+
+backend pg_primary
+  mode tcp
+  option httpchk GET /primary
+  http-check expect status 200
+  default-server inter 2s fall 3 rise 2 on-marked-down shutdown-sessions
+{% for h in groups['postgres_nodes'] %}
+  server {{ h }} {{ hostvars[h].node_ip }}:{{ pg_port }} check port {{ patroni_rest_port }}
+{% endfor %}
+
+frontend pg_read
+  bind {{ haproxy_bind_address }}:{{ haproxy_read_port }}
+  default_backend pg_replicas
+
+backend pg_replicas
+  mode tcp
+  balance roundrobin
+  option httpchk GET /replica
+  http-check expect status 200
+  default-server inter 2s fall 3 rise 2 on-marked-down shutdown-sessions
+{% for h in groups['postgres_nodes'] %}
+  server {{ h }} {{ hostvars[h].node_ip }}:{{ pg_port }} check port {{ patroni_rest_port }}
+{% endfor %}

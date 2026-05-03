@@ -1,0 +1,152 @@
+{% set cluster_private_cidrs_dynamic = (
+  (
+    (groups.get('postgres_nodes', []) | map('extract', hostvars, 'node_ip') | list)
+    +
+    (groups.get('lb_nodes', []) | map('extract', hostvars, 'node_ip') | list)
+  )
+  | unique
+  | map('regex_replace', '$', '/32')
+  | list
+) %}
+scope: {{ patroni_scope }}
+namespace: {{ patroni_namespace }}
+name: {{ inventory_hostname }}
+
+log:
+  level: INFO
+  dir: /var/log/patroni
+  file_num: 7
+  file_size: 104857600
+
+restapi:
+  listen: {{ node_ip }}:{{ patroni_rest_port }}
+  connect_address: {{ node_ip }}:{{ patroni_rest_port }}
+
+etcd3:
+  protocol: {{ 'https' if etcd_enable_tls else 'http' }}
+  hosts: "{% for h in groups['etcd_nodes'] %}{{ hostvars[h].node_ip }}:{{ etcd_client_port }}{% if not loop.last %},{% endif %}{% endfor %}"
+{% if etcd_enable_tls %}
+  cacert: {{ etcd_ca_file }}
+  cert: {{ etcd_cert_file }}
+  key: {{ etcd_key_file }}
+{% endif %}
+
+bootstrap:
+  dcs:
+    ttl: {{ patroni_ttl }}
+    loop_wait: {{ patroni_loop_wait }}
+    retry_timeout: {{ patroni_retry_timeout }}
+    maximum_lag_on_failover: {{ patroni_maximum_lag_on_failover }}
+    synchronous_mode: {{ patroni_synchronous_mode | bool | lower }}
+    synchronous_mode_strict: {{ patroni_synchronous_mode_strict | bool | lower }}
+    synchronous_node_count: {{ patroni_synchronous_node_count }}
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        password_encryption: {{ pg_password_encryption }}
+        wal_level: replica
+        hot_standby: "on"
+        wal_log_hints: "on"
+        max_wal_senders: 20
+        max_replication_slots: 20
+        max_connections: {{ pg_max_connections }}
+        shared_buffers: {{ pg_shared_buffers }}
+        effective_cache_size: {{ pg_effective_cache_size }}
+        maintenance_work_mem: {{ pg_maintenance_work_mem }}
+        work_mem: {{ pg_work_mem }}
+        wal_keep_size: {{ pg_wal_keep_size }}
+        max_wal_size: {{ pg_max_wal_size }}
+        min_wal_size: {{ pg_min_wal_size }}
+        checkpoint_timeout: {{ pg_checkpoint_timeout }}
+        random_page_cost: {{ pg_random_page_cost }}
+        effective_io_concurrency: {{ pg_effective_io_concurrency }}
+        track_io_timing: "on"
+        log_checkpoints: "on"
+        log_lock_waits: "on"
+        log_temp_files: "0"
+        log_min_duration_statement: "1000"
+        idle_in_transaction_session_timeout: "15min"
+        shared_preload_libraries: "pg_stat_statements"
+        pg_stat_statements.track: "all"
+{% if pg_ssl | bool %}
+        ssl: "on"
+        ssl_cert_file: "{{ pg_ssl_cert_file }}"
+        ssl_key_file: "{{ pg_ssl_key_file }}"
+{% endif %}
+  initdb:
+    - encoding: {{ pg_databases_encoding }}
+    - locale: {{ pg_databases_locale }}
+    - data-checksums
+    - auth-host: scram-sha-256
+    - auth-local: peer
+
+  pg_hba:
+    - local   all             postgres                                peer
+    - local   all             all                                     peer
+    - host    all             all             127.0.0.1/32            scram-sha-256
+    - host    replication     {{ pg_replication_user }}       127.0.0.1/32            scram-sha-256
+{% for cidr in cluster_private_cidrs_dynamic %}
+    - host    replication     {{ pg_replication_user }}       {{ cidr }}       scram-sha-256
+{% endfor %}
+{% for cidr in cluster_private_cidrs_dynamic %}
+    - host    all             all             {{ cidr }}       scram-sha-256
+{% endfor %}
+
+  users:
+    {{ pg_replication_user }}:
+      password: "{{ pg_replication_password }}"
+      options:
+        - replication
+        - login
+    {{ pg_rewind_user }}:
+      password: "{{ pg_rewind_password }}"
+      options:
+        - superuser
+        - login
+    {{ pg_admin_user }}:
+      password: "{{ pg_admin_password }}"
+      options:
+        - superuser
+        - createrole
+        - createdb
+        - login
+
+postgresql:
+  listen: 0.0.0.0:{{ pg_port }}
+  connect_address: {{ node_ip }}:{{ pg_port }}
+  data_dir: {{ pg_data_dir }}
+  bin_dir: {{ pg_bin_dir }}
+  pgpass: /var/lib/postgresql/.pgpass_patroni
+
+  pg_hba:
+    - local   all             postgres                                peer
+    - local   all             all                                     peer
+    - host    all             all             127.0.0.1/32            scram-sha-256
+    - host    replication     {{ pg_replication_user }}       127.0.0.1/32            scram-sha-256
+{% for cidr in cluster_private_cidrs_dynamic %}
+    - host    replication     {{ pg_replication_user }}       {{ cidr }}       scram-sha-256
+{% endfor %}
+{% for cidr in cluster_private_cidrs_dynamic %}
+    - host    all             all             {{ cidr }}       scram-sha-256
+{% endfor %}
+
+  authentication:
+    superuser:
+      username: {{ pg_superuser_name }}
+      password: "{{ pg_superuser_password }}"
+    replication:
+      username: {{ pg_replication_user }}
+      password: "{{ pg_replication_password }}"
+    rewind:
+      username: {{ pg_rewind_user }}
+      password: "{{ pg_rewind_password }}"
+
+  parameters:
+    unix_socket_directories: "/var/run/postgresql"
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+  nosync: false

@@ -1,0 +1,19 @@
+[Unit]
+Description=Patroni PostgreSQL HA node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+ExecStart={{ patroni_venv_path }}/bin/patroni /etc/patroni/patroni.yml
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=process
+TimeoutSec=30
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=262144
+
+[Install]
+WantedBy=multi-user.target

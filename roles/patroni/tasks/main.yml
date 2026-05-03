@@ -1,0 +1,147 @@
+---
+- name: Install postgresql-common
+  ansible.builtin.apt:
+    name: postgresql-common
+    state: present
+    update_cache: true
+
+- name: Disable automatic Debian/Ubuntu main cluster creation
+  ansible.builtin.copy:
+    dest: /etc/postgresql-common/createcluster.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by pg-db-ha. Patroni owns cluster creation.
+      create_main_cluster = false
+
+- name: Install PostgreSQL and Python build dependencies
+  ansible.builtin.apt:
+    name:
+      - "postgresql-{{ pg_version }}"
+      - "postgresql-client-{{ pg_version }}"
+      - "postgresql-contrib-{{ pg_version }}"
+      - libpq-dev
+      - build-essential
+      - python3-dev
+      - python3-psycopg2
+      - python3-venv
+      - python3-pip
+    state: present
+    update_cache: true
+
+- name: Stop stock postgresql service
+  ansible.builtin.systemd:
+    name: postgresql
+    state: stopped
+    enabled: false
+  failed_when: false
+
+- name: Check existing data dir
+  ansible.builtin.stat:
+    path: "{{ pg_data_dir }}/PG_VERSION"
+  register: pg_data_version
+
+- name: Check Patroni config
+  ansible.builtin.stat:
+    path: /etc/patroni/patroni.yml
+  register: patroni_config_stat
+
+- name: Refuse unmanaged existing pg main
+  ansible.builtin.fail:
+    msg: >-
+      Refusing to manage existing {{ pg_data_dir }} because Patroni config is not present.
+      This protects an existing pg main. Use pg_allow_drop_debian_main_cluster only on a new host.
+  when:
+    - pg_data_version.stat.exists
+    - not patroni_config_stat.stat.exists
+    - not pg_allow_existing_data_dir | bool
+    - not pg_allow_drop_debian_main_cluster | bool
+
+- name: List Debian clusters
+  ansible.builtin.command: pg_lsclusters --no-header
+  register: pg_lsclusters
+  changed_when: false
+  failed_when: false
+
+- name: Drop Debian main cluster only when explicitly allowed
+  ansible.builtin.command: "pg_dropcluster --stop {{ pg_version }} main"
+  when:
+    - pg_allow_drop_debian_main_cluster | bool
+    - pg_lsclusters.stdout is search('^' ~ pg_version ~ '\\s+main\\s+', multiline=True)
+
+- name: Create Patroni venv
+  ansible.builtin.pip:
+    name:
+      - pip
+      - setuptools
+      - wheel
+    state: latest
+    virtualenv: "{{ patroni_venv_path }}"
+    virtualenv_command: python3 -m venv
+
+- name: Install Patroni
+  ansible.builtin.pip:
+    name: "{{ patroni_pip_packages }}"
+    state: present
+    virtualenv: "{{ patroni_venv_path }}"
+    virtualenv_command: python3 -m venv
+
+- name: Ensure dirs
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "/etc/patroni", owner: "postgres", group: "postgres", mode: "0750" }
+    - { path: "/var/log/patroni", owner: "postgres", group: "postgres", mode: "0750" }
+    - { path: "/var/run/postgresql", owner: "postgres", group: "postgres", mode: "2775" }
+
+- name: Template patroni.yml
+  ansible.builtin.template:
+    src: patroni.yml.j2
+    dest: /etc/patroni/patroni.yml
+    owner: postgres
+    group: postgres
+    mode: "0600"
+    backup: true
+  notify: Restart patroni
+
+- name: Template patronictl.yml
+  ansible.builtin.template:
+    src: patronictl.yml.j2
+    dest: /etc/patroni/patronictl.yml
+    owner: postgres
+    group: postgres
+    mode: "0600"
+
+- name: Install systemd service
+  ansible.builtin.template:
+    src: patroni.service.j2
+    dest: /etc/systemd/system/patroni.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart patroni
+
+- name: Enable and start Patroni
+  ansible.builtin.systemd:
+    name: patroni
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait for Patroni REST
+  ansible.builtin.uri:
+    url: "http://{{ node_ip }}:{{ patroni_rest_port }}/health"
+    status_code: [200, 503]
+    return_content: false
+  register: patroni_health
+  retries: 60
+  delay: 5
+  until: patroni_health.status is defined
+  changed_when: false

@@ -1,0 +1,2 @@
+DATA_SOURCE_NAME='postgresql://{{ pg_devops_user }}:{{ pg_devops_password | urlencode }}@127.0.0.1:{{ pg_port }}/postgres?sslmode={{ (pg_ssl | bool) | ternary("require", "disable") }}'
+ARGS='--web.listen-address={{ postgres_exporter_listen_address }}:{{ postgres_exporter_listen_port }}'

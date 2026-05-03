@@ -1,0 +1,51 @@
+---
+all:
+  vars:
+    ansible_user: ubuntu
+    ansible_become: true
+
+  children:
+    postgres_nodes:
+      hosts:
+        pg-node-1:
+          ansible_host: 10.30.10.100
+          node_ip: 10.30.10.100
+
+        pg-node-2:
+          ansible_host: 10.30.10.105
+          node_ip: 10.30.10.105
+
+        pg-node-3:
+          ansible_host: 10.30.10.110
+          node_ip: 10.30.10.110
+
+        pg-node-4:
+          ansible_host: 10.30.10.2
+          node_ip: 10.30.10.2
+
+        pg-node-5:
+          ansible_host: 10.30.10.3
+          node_ip: 10.30.10.3
+
+    # Minimum etcd quorum is 3. Keep it odd-sized: 3 or 5.
+    # This example co-locates etcd on the DB nodes.
+    etcd_nodes:
+      hosts:
+        pg-node-1:
+        pg-node-2:
+        pg-node-3:
+        pg-node-4:
+        pg-node-5:
+
+    # PgBouncer + HAProxy + Keepalived nodes.
+    # Keep these separate from DB nodes for the requested production layout.
+    lb_nodes:
+      hosts:
+        pg-lb-1:
+          ansible_host: 10.30.10.11
+          node_ip: 10.30.10.11
+          keepalived_interface: eth0
+        pg-lb-2:
+          ansible_host: 10.30.10.12
+          node_ip: 10.30.10.10
+          keepalived_interface: eth0

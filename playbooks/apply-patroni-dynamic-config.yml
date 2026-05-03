@@ -1,0 +1,27 @@
+---
+# Example:
+# ansible-playbook -i inventory/production.yml playbooks/apply-patroni-dynamic-config.yml \
+#   -e patroni_dynamic_config='{"postgresql.parameters.max_connections":"600"}'
+
+- name: Apply selected Patroni dynamic config
+  hosts: postgres_nodes[0]
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Require explicit config map
+      ansible.builtin.assert:
+        that:
+          - patroni_dynamic_config is defined
+          - patroni_dynamic_config | type_debug == 'dict'
+          - patroni_dynamic_config | length > 0
+        fail_msg: "Pass -e patroni_dynamic_config='{\"key\":\"value\"}'"
+        quiet: true
+
+    - name: Apply setting
+      ansible.builtin.command: >
+        /opt/patroni/venv/bin/patronictl
+        -c /etc/patroni/patronictl.yml
+        edit-config --force
+        -s {{ item.key }}={{ item.value }}
+      loop: "{{ patroni_dynamic_config | dict2items }}"
+      changed_when: true

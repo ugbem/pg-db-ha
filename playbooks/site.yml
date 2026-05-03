@@ -1,0 +1,412 @@
+---
+- name: Preflight checks
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tags: ['always']
+  vars:
+    ansible_become: false
+    pg_nodes: "{{ groups.get('postgres_nodes', []) }}"
+    etcd_hosts: "{{ groups.get('etcd_nodes', []) }}"
+    lb_hosts: "{{ groups.get('lb_nodes', []) }}"
+    all_ha_hosts: "{{ (pg_nodes + etcd_hosts + lb_hosts) | unique }}"
+    required_secret_values:
+      - "{{ pg_superuser_password }}"
+      - "{{ pg_replication_password }}"
+      - "{{ pg_rewind_password }}"
+      - "{{ pg_admin_password }}"
+      - "{{ pg_app_password }}"
+      - "{{ pg_devops_password }}"
+      - "{{ pgbouncer_auth_password }}"
+      - "{{ haproxy_stats_password }}"
+      - "{{ keepalived_auth_pass }}"
+
+  tasks:
+    - name: Validate topology
+      ansible.builtin.assert:
+        that:
+          - pg_nodes | length >= 3
+          - etcd_hosts | length >= 3
+          - lb_hosts | length >= 2
+          - (etcd_hosts | length) % 2 == 1
+          - (pg_nodes | length) % 2 == 1
+          - allow_lb_on_postgres_nodes | bool or ((pg_nodes | intersect(lb_hosts)) | length == 0)
+        fail_msg: "Need odd PostgreSQL nodes 3/5, odd etcd quorum 3/5, and at least 2 separate LB nodes."
+        quiet: true
+
+    - name: Validate node_ip on all HA hosts
+      ansible.builtin.assert:
+        that:
+          - hostvars[item].node_ip is defined
+          - hostvars[item].node_ip | string | length > 0
+        fail_msg: "Host {{ item }} must define node_ip."
+        quiet: true
+      loop: "{{ all_ha_hosts }}"
+
+    - name: Validate keepalived secret length
+      ansible.builtin.assert:
+        that:
+          - keepalived_auth_pass | string | length <= 8
+          - keepalived_auth_pass != '__CHANGE_ME__'
+        fail_msg: "keepalived_auth_pass must be supplied and must be <= 8 chars."
+        quiet: true
+      no_log: true
+
+    - name: Validate secrets
+      ansible.builtin.assert:
+        that:
+          - item is defined
+          - item | string | length >= 8
+          - item != '__CHANGE_ME__'
+        fail_msg: "Missing secret. Run scripts/run-site.sh or pass an ansible-vault file."
+        quiet: true
+      loop: "{{ required_secret_values }}"
+      no_log: true
+
+
+- name: Validate OS
+  hosts: postgres_nodes:etcd_nodes:lb_nodes
+  gather_facts: true
+  become: false
+  tags: ['always']
+  vars:
+    ansible_become: false
+
+  tasks:
+    - name: Debian/Ubuntu only
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == 'Debian'
+          - ansible_distribution in ['Debian', 'Ubuntu']
+        fail_msg: "This automation supports Debian/Ubuntu targets only."
+        quiet: true
+
+
+- name: Base packages and repository
+  hosts: postgres_nodes:etcd_nodes:lb_nodes
+  gather_facts: true
+  become: true
+  tags: ['base', 'db', 'lb']
+  roles:
+    - role: base
+      tags: ['base', 'db', 'lb']
+
+    - role: monitoring
+      tags: ['base', 'monitoring', 'node_exporter', 'db', 'lb']
+      vars:
+        monitoring_install_node_exporter: true
+
+
+- name: Deploy etcd quorum
+  hosts: etcd_nodes
+  gather_facts: true
+  become: true
+  tags: ['db', 'etcd']
+  roles:
+    - role: etcd
+      tags: ['db', 'etcd']
+
+
+- name: Deploy Patroni PostgreSQL
+  hosts: postgres_nodes
+  gather_facts: true
+  become: true
+  tags: ['db', 'patroni']
+  roles:
+    - role: patroni
+      tags: ['db', 'patroni']
+
+
+- name: Detect Patroni primary
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tags: ['db', 'patroni', 'postgres_users']
+  vars:
+    ansible_become: false
+
+    # Override this if you want a different probe node:
+    # -e patroni_probe_delegate_override=pg-node-2
+    patroni_probe_delegate: "{{ patroni_probe_delegate_override | default(groups['postgres_nodes'][0]) }}"
+
+    primary_probe_script: |
+      set -u
+
+      command -v curl >/dev/null 2>&1 || {
+        echo "curl is required on $(hostname -f 2>/dev/null || hostname)" >&2
+        exit 2
+      }
+
+      echo "Detecting Patroni primary from $(hostname -f 2>/dev/null || hostname)"
+      echo
+
+      for i in $(seq 1 60); do
+        echo "Attempt ${i}/60"
+
+      {% for h in groups['postgres_nodes'] %}
+        code="$(curl -sS -o /dev/null -w '%{http_code}' \
+          --connect-timeout 1 \
+          --max-time 3 \
+          'http://{{ hostvars[h].get("node_ip", hostvars[h].get("ansible_host", h)) }}:{{ patroni_rest_port }}/primary' || true)"
+
+        echo "{{ h }} -> http://{{ hostvars[h].get("node_ip", hostvars[h].get("ansible_host", h)) }}:{{ patroni_rest_port }}/primary -> $code"
+
+        if [ "$code" = "200" ]; then
+          echo "PRIMARY_HOST={{ h }}"
+          exit 0
+        fi
+      {% endfor %}
+
+        echo
+        sleep 2
+      done
+
+      echo "No Patroni primary became available." >&2
+      exit 1
+
+  tasks:
+    - name: Wait for writable primary without sudo or remote Python
+      ansible.builtin.raw: |
+        /bin/bash -lc {{ primary_probe_script | quote }}
+      delegate_to: "{{ patroni_probe_delegate }}"
+      become: false
+      vars:
+        ansible_become: false
+      register: patroni_primary_detect
+      changed_when: false
+
+    - name: Show Patroni primary detection output
+      ansible.builtin.debug:
+        var: patroni_primary_detect.stdout_lines
+
+    - name: Extract detected Patroni primary host
+      ansible.builtin.set_fact:
+        patroni_primary_host: >-
+          {{
+            (
+              patroni_primary_detect.stdout_lines
+              | select('match', '^PRIMARY_HOST=')
+              | list
+              | first
+              | default('')
+            )
+            | regex_replace('^PRIMARY_HOST=', '')
+          }}
+
+    - name: Confirm detected Patroni primary host
+      ansible.builtin.assert:
+        that:
+          - patroni_primary_host is defined
+          - patroni_primary_host | length > 0
+          - patroni_primary_host in groups['postgres_nodes']
+        fail_msg: >-
+          Could not detect a valid Patroni primary.
+          Output was:
+          {{ patroni_primary_detect.stdout }}
+        quiet: true
+
+    - name: Add primary runtime group
+      ansible.builtin.add_host:
+        name: "{{ patroni_primary_host }}"
+        groups: patroni_primary_runtime
+
+
+- name: Create DB users and app database
+  hosts: patroni_primary_runtime
+  gather_facts: false
+  become: true
+  tags: ['db', 'postgres_users']
+  roles:
+    - role: postgres_users
+      tags: ['db', 'postgres_users']
+
+
+- name: Install postgres_exporter
+  hosts: postgres_nodes
+  gather_facts: true
+  become: true
+  tags: ['db', 'monitoring', 'postgres_exporter']
+  roles:
+    - role: monitoring
+      tags: ['db', 'monitoring', 'postgres_exporter']
+      vars:
+        monitoring_install_postgres_exporter: true
+      when: postgres_exporter_enabled | bool
+
+
+- name: Deploy PgBouncer, HAProxy and Keepalived
+  hosts: lb_nodes
+  gather_facts: true
+  become: true
+  tags: ['lb', 'pgbouncer', 'haproxy', 'keepalived']
+  roles:
+    - role: lb
+      tags: ['lb', 'pgbouncer', 'haproxy', 'keepalived']
+
+
+- name: Validate final endpoints
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tags: ['validate']
+  vars:
+    ansible_become: false
+
+    # Override these if needed:
+    # -e patroni_probe_delegate_override=pg-node-2
+    # -e vip_probe_delegate_override=pg-lb-2
+    patroni_probe_delegate: "{{ patroni_probe_delegate_override | default(groups['postgres_nodes'][0]) }}"
+    vip_probe_delegate: "{{ vip_probe_delegate_override | default(groups['lb_nodes'][0]) }}"
+
+    patroni_validate_script: |
+      set -u
+
+      command -v curl >/dev/null 2>&1 || {
+        echo "curl is required on $(hostname -f 2>/dev/null || hostname)" >&2
+        exit 2
+      }
+
+      primary_nodes=""
+      replica_nodes=""
+      unhealthy_nodes=""
+
+      echo "Patroni endpoint validation running from $(hostname -f 2>/dev/null || hostname)"
+      echo
+
+      {% for h in groups['postgres_nodes'] %}
+      node="{{ h }}"
+      base_url="http://{{ hostvars[h].get("node_ip", hostvars[h].get("ansible_host", h)) }}:{{ patroni_rest_port }}"
+
+      primary_code="$(curl -sS -o /dev/null -w '%{http_code}' \
+        --connect-timeout 1 \
+        --max-time 5 \
+        "${base_url}/primary" || true)"
+
+      replica_code="$(curl -sS -o /dev/null -w '%{http_code}' \
+        --connect-timeout 1 \
+        --max-time 5 \
+        "${base_url}/replica" || true)"
+
+      echo "${node} -> ${base_url}/primary -> status=${primary_code}"
+      echo "${node} -> ${base_url}/replica -> status=${replica_code}"
+
+      if [ "${primary_code}" = "200" ]; then
+        primary_nodes="${primary_nodes} ${node}"
+      fi
+
+      if [ "${replica_code}" = "200" ]; then
+        replica_nodes="${replica_nodes} ${node}"
+      fi
+
+      if [ "${primary_code}" != "200" ] && [ "${replica_code}" != "200" ]; then
+        unhealthy_nodes="${unhealthy_nodes} ${node}"
+      fi
+
+      echo
+      {% endfor %}
+
+      echo "PRIMARY_NODES=$(echo "${primary_nodes}" | xargs)"
+      echo "REPLICA_NODES=$(echo "${replica_nodes}" | xargs)"
+      echo "UNHEALTHY_NODES=$(echo "${unhealthy_nodes}" | xargs)"
+
+    vip_validate_script: |
+      set -u
+
+      echo "Checking PgBouncer VIP from $(hostname -f 2>/dev/null || hostname)"
+      echo "VIP={{ keepalived_virtual_ip }}"
+      echo "PORT={{ pgbouncer_listen_port }}"
+
+      for i in $(seq 1 15); do
+        if command -v nc >/dev/null 2>&1; then
+          nc -z -w 2 "{{ keepalived_virtual_ip }}" "{{ pgbouncer_listen_port }}" && {
+            echo "VIP_OK=1"
+            exit 0
+          }
+        else
+          timeout 2 bash -lc '</dev/tcp/{{ keepalived_virtual_ip }}/{{ pgbouncer_listen_port }}' && {
+            echo "VIP_OK=1"
+            exit 0
+          }
+        fi
+
+        sleep 1
+      done
+
+      echo "VIP_OK=0"
+      echo "PgBouncer VIP {{ keepalived_virtual_ip }}:{{ pgbouncer_listen_port }} is not reachable" >&2
+      exit 1
+
+  tasks:
+    - name: Probe Patroni endpoints without remote Python
+      ansible.builtin.raw: |
+        /bin/bash -lc {{ patroni_validate_script | quote }}
+      delegate_to: "{{ patroni_probe_delegate }}"
+      become: false
+      vars:
+        ansible_become: false
+      register: patroni_validate_raw
+      changed_when: false
+
+    - name: Show Patroni endpoint probe responses
+      ansible.builtin.debug:
+        var: patroni_validate_raw.stdout_lines
+
+    - name: Extract Patroni HA summary lines
+      ansible.builtin.set_fact:
+        patroni_primary_nodes_line: "{{ ((patroni_validate_raw.stdout_lines | select('match', '^PRIMARY_NODES=') | list) + ['PRIMARY_NODES=']) | first }}"
+        patroni_replica_nodes_line: "{{ ((patroni_validate_raw.stdout_lines | select('match', '^REPLICA_NODES=') | list) + ['REPLICA_NODES=']) | first }}"
+        patroni_unhealthy_nodes_line: "{{ ((patroni_validate_raw.stdout_lines | select('match', '^UNHEALTHY_NODES=') | list) + ['UNHEALTHY_NODES=']) | first }}"
+
+    - name: Build Patroni HA validation result
+      ansible.builtin.set_fact:
+        patroni_primary_nodes: "{{ (patroni_primary_nodes_line | regex_replace('^PRIMARY_NODES=', '') | trim).split() }}"
+        patroni_replica_nodes: "{{ (patroni_replica_nodes_line | regex_replace('^REPLICA_NODES=', '') | trim).split() }}"
+        patroni_unhealthy_nodes: "{{ (patroni_unhealthy_nodes_line | regex_replace('^UNHEALTHY_NODES=', '') | trim).split() }}"
+
+    - name: Show Patroni HA result
+      ansible.builtin.debug:
+        msg:
+          primary_nodes: "{{ patroni_primary_nodes }}"
+          replica_nodes: "{{ patroni_replica_nodes }}"
+          unhealthy_nodes: "{{ patroni_unhealthy_nodes }}"
+
+    - name: Assert exactly one Patroni primary
+      ansible.builtin.assert:
+        that:
+          - patroni_primary_nodes | length == 1
+        fail_msg: >-
+          Expected exactly one Patroni primary.
+          primary_nodes={{ patroni_primary_nodes }},
+          replica_nodes={{ patroni_replica_nodes }},
+          unhealthy_nodes={{ patroni_unhealthy_nodes }}.
+        quiet: true
+
+    - name: Assert remaining Patroni nodes are healthy replicas
+      ansible.builtin.assert:
+        that:
+          - patroni_replica_nodes | length == ((groups['postgres_nodes'] | length) - 1)
+          - patroni_unhealthy_nodes | length == 0
+        fail_msg: >-
+          Patroni is not fully HA yet.
+          Expected {{ (groups['postgres_nodes'] | length) - 1 }} replicas.
+          primary_nodes={{ patroni_primary_nodes }},
+          replica_nodes={{ patroni_replica_nodes }},
+          unhealthy_nodes={{ patroni_unhealthy_nodes }}.
+        quiet: true
+
+    - name: Verify PgBouncer VIP without remote Python
+      ansible.builtin.raw: |
+        /bin/bash -lc {{ vip_validate_script | quote }}
+      delegate_to: "{{ vip_probe_delegate }}"
+      become: false
+      vars:
+        ansible_become: false
+      register: vip_validate_raw
+      changed_when: false
+
+    - name: Show PgBouncer VIP validation
+      ansible.builtin.debug:
+        var: vip_validate_raw.stdout_lines

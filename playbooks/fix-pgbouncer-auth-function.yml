@@ -1,0 +1,73 @@
+---
+- name: Fix PgBouncer auth_query function on Patroni primary
+  hosts: postgres_nodes
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Install PgBouncer auth function on current primary only
+      ansible.builtin.raw: |
+        /bin/bash -s <<'BASH'
+        set -eu
+
+        NODE_IP="{{ node_ip | default(ansible_host) }}"
+        PRIMARY_CODE="$(curl -sS -o /dev/null -w '%{http_code}' \
+          --connect-timeout 1 \
+          --max-time 3 \
+          "http://${NODE_IP}:{{ patroni_rest_port }}/primary" || true)"
+
+        if [ "$PRIMARY_CODE" != "200" ]; then
+          echo "$(hostname -f 2>/dev/null || hostname) is not primary. Skipping."
+          exit 0
+        fi
+
+        echo "$(hostname -f 2>/dev/null || hostname) is primary. Installing PgBouncer auth function."
+
+        cat > /tmp/pgbouncer-auth-function.sql <<'SQL'
+        CREATE SCHEMA IF NOT EXISTS pgbouncer;
+
+        REVOKE ALL ON SCHEMA pgbouncer FROM PUBLIC;
+        GRANT USAGE ON SCHEMA pgbouncer TO "{{ pgbouncer_auth_user }}";
+
+        CREATE OR REPLACE FUNCTION pgbouncer.user_lookup(
+          IN i_username text,
+          OUT uname text,
+          OUT phash text
+        )
+        RETURNS record
+        LANGUAGE sql
+        SECURITY DEFINER
+        SET search_path = pg_catalog
+        AS $$
+          SELECT rolname::text, rolpassword::text
+          FROM pg_authid
+          WHERE rolname = i_username
+            AND rolcanlogin
+            AND rolpassword IS NOT NULL;
+        $$;
+
+        ALTER FUNCTION pgbouncer.user_lookup(text) OWNER TO postgres;
+        REVOKE ALL ON FUNCTION pgbouncer.user_lookup(text) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION pgbouncer.user_lookup(text) TO "{{ pgbouncer_auth_user }}";
+        SQL
+
+        sudo -u postgres psql -h /var/run/postgresql -p {{ pg_port }} -d postgres -v ON_ERROR_STOP=1 -c 'GRANT CONNECT ON DATABASE postgres TO "{{ pgbouncer_auth_user }}";'
+        sudo -u postgres psql -h /var/run/postgresql -p {{ pg_port }} -d postgres -v ON_ERROR_STOP=1 -c 'GRANT CONNECT ON DATABASE "{{ pg_app_database }}" TO "{{ pgbouncer_auth_user }}";'
+
+        for db in postgres "{{ pg_app_database }}"; do
+          echo "Installing pgbouncer.user_lookup in database: $db"
+          sudo -u postgres psql -h /var/run/postgresql -p {{ pg_port }} -d "$db" -v ON_ERROR_STOP=1 -f /tmp/pgbouncer-auth-function.sql
+        done
+
+        echo "Testing auth lookup from app database..."
+        sudo -u postgres psql -h /var/run/postgresql -p {{ pg_port }} -d "{{ pg_app_database }}" -v ON_ERROR_STOP=1 -Atc \
+          "SELECT uname FROM pgbouncer.user_lookup('{{ pg_app_user }}');"
+
+        echo "PgBouncer auth function fixed."
+        BASH
+      register: fix_pgbouncer_auth_result
+      changed_when: true
+
+    - name: Show PgBouncer auth function result
+      ansible.builtin.debug:
+        var: fix_pgbouncer_auth_result.stdout_lines

@@ -1,0 +1,13 @@
+---
+- name: Patroni status
+  hosts: postgres_nodes[0]
+  gather_facts: false
+  become: true
+  tasks:
+    - name: patronictl list
+      ansible.builtin.command: /opt/patroni/venv/bin/patronictl -c /etc/patroni/patronictl.yml list
+      register: out
+      changed_when: false
+
+    - ansible.builtin.debug:
+        var: out.stdout_lines

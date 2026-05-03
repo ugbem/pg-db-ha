@@ -1,0 +1,39 @@
+[databases]
+{{ pg_app_database }} = host=127.0.0.1 port={{ haproxy_write_port }} dbname={{ pg_app_database }} pool_size={{ pgbouncer_default_pool_size }}
+{{ pg_app_database }}_ro = host=127.0.0.1 port={{ haproxy_read_port }} dbname={{ pg_app_database }} pool_size={{ pgbouncer_default_pool_size }}
+* = host=127.0.0.1 port={{ haproxy_write_port }}
+
+[pgbouncer]
+listen_addr = {{ pgbouncer_listen_addr }}
+listen_port = {{ pgbouncer_listen_port }}
+unix_socket_dir = /var/run/pgbouncer
+
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+auth_user = {{ pgbouncer_auth_user }}
+auth_query = SELECT uname, phash FROM pgbouncer.user_lookup($1)
+
+admin_users = {{ pg_admin_user }}
+stats_users = {{ pg_admin_user }},{{ pg_devops_user }}
+
+pool_mode = {{ pgbouncer_pool_mode }}
+max_client_conn = {{ pgbouncer_max_client_conn }}
+default_pool_size = {{ pgbouncer_default_pool_size }}
+min_pool_size = {{ pgbouncer_min_pool_size }}
+reserve_pool_size = {{ pgbouncer_reserve_pool_size }}
+
+server_reset_query = {{ pgbouncer_server_reset_query }}
+ignore_startup_parameters = {{ pgbouncer_ignore_startup_parameters }}
+
+server_login_retry = 2
+server_check_delay = 5
+server_check_query = select 1
+query_timeout = 0
+client_idle_timeout = 0
+idle_transaction_timeout = 300
+log_connections = 1
+log_disconnections = 1
+log_pooler_errors = 1
+
+pidfile = /var/run/pgbouncer/pgbouncer.pid
+logfile = /var/log/postgresql/pgbouncer.log

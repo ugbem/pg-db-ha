@@ -1,0 +1,218 @@
+---
+- name: Apply live dynamic Patroni pg_hba
+  hosts: postgres_nodes
+  gather_facts: false
+  become: true
+  run_once: true
+  tags: ['apply_pg_hba', 'patroni']
+
+  vars:
+    patroni_command_timeout: 45
+
+    pg_replication_hosts_dynamic: >-
+      {{
+        groups.get('postgres_nodes', [])
+        | map('extract', hostvars, 'node_ip')
+        | list
+        | unique
+        | list
+      }}
+
+    pg_client_hosts_dynamic: >-
+      {{
+        (
+          (groups.get('postgres_nodes', []) | map('extract', hostvars, 'node_ip') | list)
+          +
+          (groups.get('lb_nodes', []) | map('extract', hostvars, 'node_ip') | list)
+          +
+          [keepalived_virtual_ip]
+        )
+        | unique
+        | list
+      }}
+
+    pg_replication_cidrs_dynamic: >-
+      {{
+        pg_replication_hosts_dynamic
+        | map('regex_replace', '$', '/32')
+        | list
+      }}
+
+    pg_client_cidrs_dynamic: >-
+      {{
+        pg_client_hosts_dynamic
+        | map('regex_replace', '$', '/32')
+        | list
+      }}
+
+    # Optional extra CIDRs:
+    # ansible-playbook ... -e extra_pg_hba_client_cidrs='["10.30.10.0/24"]'
+    pg_client_cidrs_final: >-
+      {{
+        (
+          pg_client_cidrs_dynamic
+          +
+          (extra_pg_hba_client_cidrs | default([]))
+        )
+        | unique
+        | list
+      }}
+
+  tasks:
+    - name: Initialize pg_hba lines
+      ansible.builtin.set_fact:
+        pg_hba_lines:
+          - "local   all             postgres                                peer"
+          - "local   all             all                                     peer"
+          - "host    all             all             127.0.0.1/32            scram-sha-256"
+          - "host    replication     {{ pg_replication_user }}       127.0.0.1/32            scram-sha-256"
+
+    - name: Add dynamic PostgreSQL replication pg_hba lines
+      ansible.builtin.set_fact:
+        pg_hba_lines: "{{ pg_hba_lines + ['host    replication     ' ~ pg_replication_user ~ '       ' ~ item ~ '       scram-sha-256'] }}"
+      loop: "{{ pg_replication_cidrs_dynamic }}"
+
+    - name: Add dynamic PostgreSQL client pg_hba lines
+      ansible.builtin.set_fact:
+        pg_hba_lines: "{{ pg_hba_lines + ['host    all             all             ' ~ item ~ '       scram-sha-256'] }}"
+      loop: "{{ pg_client_cidrs_final }}"
+
+    - name: Show generated pg_hba lines
+      ansible.builtin.debug:
+        msg:
+          replication_cidrs: "{{ pg_replication_cidrs_dynamic }}"
+          client_cidrs: "{{ pg_client_cidrs_final }}"
+          pg_hba_lines: "{{ pg_hba_lines }}"
+
+    - name: Write live Patroni pg_hba YAML without remote Python
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        echo "Running on: $(hostname -f 2>/dev/null || hostname)"
+
+        : > /tmp/patroni-pg-hba.yml
+        printf "%s\n" "postgresql:" >> /tmp/patroni-pg-hba.yml
+        printf "%s\n" "  pg_hba:" >> /tmp/patroni-pg-hba.yml
+        {% for line in pg_hba_lines %}
+        printf "%s\n" "    - \"{{ line }}\"" >> /tmp/patroni-pg-hba.yml
+        {% endfor %}
+
+        echo
+        echo "Generated /tmp/patroni-pg-hba.yml:"
+        cat -n /tmp/patroni-pg-hba.yml
+        '
+      register: write_pg_hba_result
+      changed_when: true
+
+    - name: Show written pg_hba YAML
+      ansible.builtin.debug:
+        var: write_pg_hba_result.stdout_lines
+
+    - name: Apply live pg_hba through Patroni with timeout
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        export EDITOR=true
+        export VISUAL=true
+        export PAGER=cat
+
+        PATRONICTL="{{ patroni_venv_path | default("/opt/patroni/venv") }}/bin/patronictl"
+
+        if [ ! -x "$PATRONICTL" ]; then
+          PATRONICTL="$(command -v patronictl 2>/dev/null || true)"
+        fi
+
+        if [ -z "$PATRONICTL" ]; then
+          PATRONICTL="$(find /opt /usr/local /usr -path "*/bin/patronictl" -type f -executable 2>/dev/null | head -n 1 || true)"
+        fi
+
+        if [ -z "$PATRONICTL" ] || [ ! -x "$PATRONICTL" ]; then
+          echo "Could not find patronictl on $(hostname -f 2>/dev/null || hostname)" >&2
+          echo "Run with --limit <postgres-node-that-has-patronictl>" >&2
+          exit 1
+        fi
+
+        PATRONI_CONFIG="/etc/patroni/patronictl.yml"
+
+        if [ ! -f "$PATRONI_CONFIG" ]; then
+          PATRONI_CONFIG="/etc/patroni/patroni.yml"
+        fi
+
+        if [ ! -f "$PATRONI_CONFIG" ]; then
+          echo "Could not find /etc/patroni/patronictl.yml or /etc/patroni/patroni.yml" >&2
+          exit 1
+        fi
+
+        echo "Using patronictl: $PATRONICTL"
+        echo "Using config: $PATRONI_CONFIG"
+        echo "Applying pg_hba to Patroni scope: {{ patroni_scope }}"
+        echo "Timeout: {{ patroni_command_timeout }} seconds"
+        echo
+
+        timeout {{ patroni_command_timeout }}s "$PATRONICTL" \
+          -c "$PATRONI_CONFIG" \
+          edit-config \
+          --force \
+          --apply /tmp/patroni-pg-hba.yml \
+          {{ patroni_scope }} \
+          </dev/null
+
+        echo
+        echo "Patroni edit-config completed."
+        '
+      register: apply_pg_hba_result
+      changed_when: true
+
+    - name: Show apply result
+      ansible.builtin.debug:
+        var: apply_pg_hba_result.stdout_lines
+
+    - name: Reload Patroni/PostgreSQL config with timeout
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        export EDITOR=true
+        export VISUAL=true
+        export PAGER=cat
+
+        PATRONICTL="{{ patroni_venv_path | default("/opt/patroni/venv") }}/bin/patronictl"
+
+        if [ ! -x "$PATRONICTL" ]; then
+          PATRONICTL="$(command -v patronictl 2>/dev/null || true)"
+        fi
+
+        if [ -z "$PATRONICTL" ]; then
+          PATRONICTL="$(find /opt /usr/local /usr -path "*/bin/patronictl" -type f -executable 2>/dev/null | head -n 1 || true)"
+        fi
+
+        PATRONI_CONFIG="/etc/patroni/patronictl.yml"
+
+        if [ ! -f "$PATRONI_CONFIG" ]; then
+          PATRONI_CONFIG="/etc/patroni/patroni.yml"
+        fi
+
+        echo "Reloading Patroni/PostgreSQL config..."
+        timeout {{ patroni_command_timeout }}s "$PATRONICTL" \
+          -c "$PATRONI_CONFIG" \
+          reload \
+          --force \
+          {{ patroni_scope }} \
+          </dev/null || true
+
+        echo
+        echo "Current Patroni pg_hba section:"
+        timeout {{ patroni_command_timeout }}s "$PATRONICTL" \
+          -c "$PATRONI_CONFIG" \
+          show-config \
+          </dev/null \
+          | sed -n "/pg_hba:/,/^[^ ]/p" || true
+        '
+      register: reload_pg_hba_result
+      changed_when: true
+
+    - name: Show reload result
+      ansible.builtin.debug:
+        var: reload_pg_hba_result.stdout_lines

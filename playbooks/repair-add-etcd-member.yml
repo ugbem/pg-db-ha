@@ -1,0 +1,306 @@
+---
+- name: Confirm etcd repair inputs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+
+  vars:
+    target_node_ip: "{{ hostvars[target_etcd_node].node_ip | default(hostvars[target_etcd_node].ansible_host) }}"
+    etcd_protocol: "{{ 'https' if etcd_enable_tls else 'http' }}"
+    etcd_initial_cluster_dynamic: >-
+      {%- for h in groups['etcd_nodes'] -%}
+      {{ h }}={{ etcd_protocol }}://{{ hostvars[h].node_ip | default(hostvars[h].ansible_host) }}:{{ etcd_peer_port }}{% if not loop.last %},{% endif %}
+      {%- endfor -%}
+
+  tasks:
+    - name: Require target and seed node
+      ansible.builtin.assert:
+        that:
+          - target_etcd_node is defined
+          - target_etcd_node in groups['etcd_nodes']
+          - etcd_seed_node is defined
+          - etcd_seed_node in groups['etcd_nodes']
+          - etcd_seed_node != target_etcd_node
+        fail_msg: "Run with -e target_etcd_node=pg-node-5 -e etcd_seed_node=pg-node-2"
+        quiet: true
+
+    - name: Show repair plan
+      ansible.builtin.debug:
+        msg:
+          target_etcd_node: "{{ target_etcd_node }}"
+          target_node_ip: "{{ target_node_ip }}"
+          etcd_seed_node: "{{ etcd_seed_node }}"
+          etcd_initial_cluster: "{{ etcd_initial_cluster_dynamic }}"
+
+
+- name: Stop and clean stale etcd data on target node
+  hosts: "{{ target_etcd_node }}"
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Verify this is the real remote target node
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        echo "Running on: $(hostname -f 2>/dev/null || hostname)"
+        command -v systemctl
+        id
+        '
+      changed_when: false
+
+    - name: Stop and wipe stale etcd data
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        echo "Cleaning stale etcd data on $(hostname -f 2>/dev/null || hostname)"
+
+        systemctl stop etcd || true
+        systemctl disable etcd || true
+
+        rm -rf "{{ etcd_data_dir }}"/*
+        mkdir -p "{{ etcd_data_dir }}"
+
+        if getent passwd etcd >/dev/null 2>&1; then
+          chown -R etcd:etcd "{{ etcd_data_dir }}"
+        else
+          echo "WARNING: etcd user does not exist yet on this node."
+        fi
+
+        chmod 700 "{{ etcd_data_dir }}"
+        ls -ld "{{ etcd_data_dir }}"
+        '
+      register: clean_target_result
+      changed_when: true
+
+    - name: Show target clean result
+      ansible.builtin.debug:
+        var: clean_target_result.stdout_lines
+
+
+- name: Remove stale member and add target to existing etcd cluster
+  hosts: "{{ etcd_seed_node }}"
+  gather_facts: false
+  become: true
+
+  vars:
+    target_node_ip: "{{ hostvars[target_etcd_node].node_ip | default(hostvars[target_etcd_node].ansible_host) }}"
+    etcd_protocol: "{{ 'https' if etcd_enable_tls else 'http' }}"
+
+  tasks:
+    - name: Verify seed etcd node
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+        echo "Running seed operation on: $(hostname -f 2>/dev/null || hostname)"
+        ETCDCTL_API=3 etcdctl --endpoints=http://127.0.0.1:{{ etcd_client_port }} endpoint health
+        '
+      register: seed_verify_result
+      changed_when: false
+
+    - name: Show seed verification
+      ansible.builtin.debug:
+        var: seed_verify_result.stdout_lines
+
+    - name: Remove stale target member if present
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        echo "Current etcd members before cleanup:"
+        ETCDCTL_API=3 etcdctl \
+          --endpoints=http://127.0.0.1:{{ etcd_client_port }} \
+          member list -w table
+
+        MEMBER_ID="$(
+          ETCDCTL_API=3 etcdctl \
+            --endpoints=http://127.0.0.1:{{ etcd_client_port }} \
+            member list \
+          | awk -F", " -v n="{{ target_etcd_node }}" '"'"'
+              {
+                name=$3
+                gsub(/^ +| +$/, "", name)
+                if (name == n) print $1
+              }
+            '"'"'
+        )"
+
+        if [ -n "$MEMBER_ID" ]; then
+          echo "Removing stale member {{ target_etcd_node }} with ID $MEMBER_ID"
+          ETCDCTL_API=3 etcdctl \
+            --endpoints=http://127.0.0.1:{{ etcd_client_port }} \
+            member remove "$MEMBER_ID"
+        else
+          echo "No stale member entry found for {{ target_etcd_node }}"
+        fi
+
+        echo
+        echo "Members after cleanup:"
+        ETCDCTL_API=3 etcdctl \
+          --endpoints=http://127.0.0.1:{{ etcd_client_port }} \
+          member list -w table
+        '
+      register: remove_member_result
+      changed_when: true
+
+    - name: Show stale member cleanup result
+      ansible.builtin.debug:
+        var: remove_member_result.stdout_lines
+
+    - name: Add target node as member of existing etcd cluster
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        echo "Adding {{ target_etcd_node }} to existing etcd cluster"
+        echo "Peer URL: {{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_peer_port }}"
+
+        ETCDCTL_API=3 etcdctl \
+          --endpoints=http://127.0.0.1:{{ etcd_client_port }} \
+          member add "{{ target_etcd_node }}" \
+          --peer-urls="{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_peer_port }}"
+
+        echo
+        echo "Members after add:"
+        ETCDCTL_API=3 etcdctl \
+          --endpoints=http://127.0.0.1:{{ etcd_client_port }} \
+          member list -w table
+        '
+      register: add_member_result
+      changed_when: true
+
+    - name: Show add member result
+      ansible.builtin.debug:
+        var: add_member_result.stdout_lines
+
+
+- name: Configure and start target etcd member
+  hosts: "{{ target_etcd_node }}"
+  gather_facts: false
+  become: true
+
+  vars:
+    target_node_ip: "{{ hostvars[target_etcd_node].node_ip | default(hostvars[target_etcd_node].ansible_host) }}"
+    etcd_protocol: "{{ 'https' if etcd_enable_tls else 'http' }}"
+    etcd_initial_cluster_dynamic: >-
+      {%- for h in groups['etcd_nodes'] -%}
+      {{ h }}={{ etcd_protocol }}://{{ hostvars[h].node_ip | default(hostvars[h].ansible_host) }}:{{ etcd_peer_port }}{% if not loop.last %},{% endif %}
+      {%- endfor -%}
+
+  tasks:
+    - name: Install etcd packages if missing
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        if ! command -v etcd >/dev/null 2>&1; then
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y etcd-server etcd-client
+        fi
+
+        getent passwd etcd >/dev/null
+        getent group etcd >/dev/null
+        '
+      register: install_etcd_result
+      changed_when: "'install' in install_etcd_result.stdout"
+
+    - name: Configure target etcd as existing member
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        mkdir -p "{{ etcd_data_dir }}"
+        chown -R etcd:etcd "{{ etcd_data_dir }}"
+        chmod 700 "{{ etcd_data_dir }}"
+
+        cat > /etc/default/etcd <<EOF
+            ETCD_NAME="{{ target_etcd_node }}"
+            ETCD_DATA_DIR="{{ etcd_data_dir }}"
+            ETCD_INITIAL_CLUSTER_TOKEN="{{ etcd_initial_cluster_token }}"
+            ETCD_INITIAL_CLUSTER_STATE="existing"
+            ETCD_INITIAL_CLUSTER="{{ etcd_initial_cluster_dynamic }}"
+            ETCD_LISTEN_CLIENT_URLS="{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_client_port }},http://127.0.0.1:{{ etcd_client_port }}"
+            ETCD_ADVERTISE_CLIENT_URLS="{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_client_port }}"
+            ETCD_LISTEN_PEER_URLS="{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_peer_port }}"
+            ETCD_INITIAL_ADVERTISE_PEER_URLS="{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_peer_port }}"
+            ETCD_ENABLE_V2="false"
+            ETCD_AUTO_COMPACTION_MODE="periodic"
+            ETCD_AUTO_COMPACTION_RETENTION="1h"
+            ETCD_QUOTA_BACKEND_BYTES="8589934592"
+            EOF
+
+        chown root:root /etc/default/etcd
+        chmod 0644 /etc/default/etcd
+
+        echo "New /etc/default/etcd:"
+        grep -E "ETCD_NAME|ETCD_INITIAL_CLUSTER|ETCD_INITIAL_CLUSTER_STATE|ETCD_LISTEN|ETCD_ADVERTISE" /etc/default/etcd
+        '
+      register: configure_target_result
+      changed_when: true
+
+    - name: Show target etcd config result
+      ansible.builtin.debug:
+        var: configure_target_result.stdout_lines
+
+    - name: Start target etcd
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        systemctl daemon-reload
+        systemctl enable etcd
+        systemctl restart etcd
+
+        echo "Waiting for etcd client port {{ target_node_ip }}:{{ etcd_client_port }}"
+
+        for i in $(seq 1 90); do
+          if timeout 2 bash -lc "</dev/tcp/{{ target_node_ip }}/{{ etcd_client_port }}" 2>/dev/null; then
+            echo "ETCD_PORT_OK=1"
+            systemctl status etcd --no-pager || true
+            exit 0
+          fi
+          sleep 2
+        done
+
+        echo "ETCD_PORT_OK=0"
+        systemctl status etcd --no-pager || true
+        journalctl -u etcd -n 120 --no-pager || true
+        exit 1
+        '
+      register: start_target_result
+      changed_when: true
+
+    - name: Show target etcd start result
+      ansible.builtin.debug:
+        var: start_target_result.stdout_lines
+
+
+- name: Verify etcd cluster health from seed
+  hosts: "{{ etcd_seed_node }}"
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Verify etcd member and endpoint health
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        echo "Member list:"
+        ETCDCTL_API=3 etcdctl \
+          --endpoints=http://127.0.0.1:{{ etcd_client_port }} \
+          member list -w table
+
+        echo
+        echo "Endpoint health:"
+        ETCDCTL_API=3 etcdctl \
+          --endpoints={% for h in groups["etcd_nodes"] %}http://{{ hostvars[h].node_ip | default(hostvars[h].ansible_host) }}:{{ etcd_client_port }}{% if not loop.last %},{% endif %}{% endfor %} \
+          endpoint health
+        '
+      register: etcd_health_result
+      changed_when: false
+
+    - name: Show etcd health result
+      ansible.builtin.debug:
+        var: etcd_health_result.stdout_lines

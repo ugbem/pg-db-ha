@@ -1,0 +1,5 @@
+#!/bin/sh
+pidof haproxy >/dev/null 2>&1 || exit 1
+nc -z 127.0.0.1 {{ haproxy_write_port }} >/dev/null 2>&1 || exit 1
+nc -z 127.0.0.1 {{ pgbouncer_listen_port }} >/dev/null 2>&1 || exit 1
+exit 0

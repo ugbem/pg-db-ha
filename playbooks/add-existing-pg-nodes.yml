@@ -1,0 +1,629 @@
+---
+# Add existing OS node/nodes into the PostgreSQL HA cluster.
+#
+# Usage examples:
+#
+# Add one node:
+# ansible-playbook -i inventory/production.yml playbooks/add-existing-pg-nodes.yml \
+#   -e @inventory/group_vars/vault.yml \
+#   -e add_pg_nodes='["pg-node-5"]' \
+#   -e etcd_seed_node=pg-node-2 \
+#   --ask-vault-pass -K
+#
+# Add two nodes:
+# ansible-playbook -i inventory/production.yml playbooks/add-existing-pg-nodes.yml \
+#   -e @inventory/group_vars/vault.yml \
+#   -e add_pg_nodes='["pg-node-4","pg-node-5"]' \
+#   -e etcd_seed_node=pg-node-2 \
+#   --ask-vault-pass -K
+#
+# If the target etcd member was previously started wrongly / has stale etcd data:
+# add:
+#   -e force_readd_etcd_member=true
+#
+# If the target PostgreSQL data dir is stale and must be wiped:
+# add:
+#   -e wipe_target_pg_data=true
+#
+# Notes:
+# - Target nodes must already exist in inventory under postgres_nodes.
+# - If a target node is also listed under etcd_nodes, this playbook adds it to etcd.
+# - etcd members are added one at a time.
+# - This playbook uses raw for critical remote commands so it does not depend on remote Python during bootstrap.
+
+- name: Build add-node runtime groups
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+
+  vars:
+    add_targets_to_etcd: "{{ add_targets_to_etcd | default(true) }}"
+    default_etcd_seed_candidates: "{{ groups.get('etcd_nodes', []) | difference(add_pg_nodes_list | default([])) }}"
+    default_patroni_seed_candidates: "{{ groups.get('postgres_nodes', []) | difference(add_pg_nodes_list | default([])) }}"
+
+  tasks:
+    - name: Require add_pg_nodes
+      ansible.builtin.assert:
+        that:
+          - add_pg_nodes is defined
+          - add_pg_nodes | length > 0
+        fail_msg: >-
+          Pass target nodes, for example:
+          -e add_pg_nodes='["pg-node-5"]'
+        quiet: true
+
+    - name: Normalize add_pg_nodes
+      ansible.builtin.set_fact:
+        add_pg_nodes_list: >-
+          {{
+            (
+              add_pg_nodes
+              if (add_pg_nodes is sequence and add_pg_nodes is not string)
+              else (add_pg_nodes | string).split(',')
+            )
+            | map('trim')
+            | reject('equalto', '')
+            | list
+          }}
+
+    - name: Validate target nodes are inventory postgres_nodes
+      ansible.builtin.assert:
+        that:
+          - item in groups.get('postgres_nodes', [])
+          - hostvars[item].node_ip is defined or hostvars[item].ansible_host is defined
+        fail_msg: "Target {{ item }} must exist in postgres_nodes and must have node_ip or ansible_host."
+        quiet: true
+      loop: "{{ add_pg_nodes_list }}"
+
+    - name: Build target etcd node list
+      ansible.builtin.set_fact:
+        add_etcd_nodes_list: >-
+          {{
+            (
+              add_pg_nodes_list | intersect(groups.get('etcd_nodes', []))
+            )
+            if (add_targets_to_etcd | bool)
+            else []
+          }}
+
+    - name: Select etcd seed node
+      ansible.builtin.set_fact:
+        etcd_seed_node_runtime: "{{ etcd_seed_node | default((groups.get('etcd_nodes', []) | difference(add_etcd_nodes_list))[0]) }}"
+      when: add_etcd_nodes_list | length > 0
+
+    - name: Select Patroni control node
+      ansible.builtin.set_fact:
+        patroni_ctl_node_runtime: "{{ patroni_ctl_node | default((groups.get('postgres_nodes', []) | difference(add_pg_nodes_list))[0]) }}"
+
+    - name: Add runtime target groups
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: add_pg_target_nodes
+      loop: "{{ add_pg_nodes_list }}"
+
+    - name: Add runtime target etcd group
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: add_etcd_target_nodes
+      loop: "{{ add_etcd_nodes_list }}"
+
+    - name: Show add-node plan
+      ansible.builtin.debug:
+        msg:
+          add_pg_nodes: "{{ add_pg_nodes_list }}"
+          add_etcd_nodes: "{{ add_etcd_nodes_list }}"
+          etcd_seed_node: "{{ etcd_seed_node_runtime | default('not-needed') }}"
+          patroni_ctl_node: "{{ patroni_ctl_node_runtime }}"
+          wipe_target_pg_data: "{{ wipe_target_pg_data | default(false) }}"
+          force_readd_etcd_member: "{{ force_readd_etcd_member | default(false) }}"
+
+
+- name: Bootstrap target nodes
+  hosts: add_pg_target_nodes
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Install minimum bootstrap packages
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        if command -v apt-get >/dev/null 2>&1; then
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            python3 \
+            python3-apt \
+            sudo \
+            curl \
+            ca-certificates \
+            gnupg \
+            netcat-openbsd \
+            jq \
+            acl
+        fi
+
+        echo "BOOTSTRAP_OK=1"
+        command -v python3 || true
+        '
+      register: bootstrap_result
+      changed_when: "'BOOTSTRAP_OK=1' in bootstrap_result.stdout"
+
+    - name: Show bootstrap result
+      ansible.builtin.debug:
+        var: bootstrap_result.stdout_lines
+
+
+- name: Install base packages and node_exporter on target nodes
+  hosts: add_pg_target_nodes
+  gather_facts: true
+  become: true
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+
+  roles:
+    - role: base
+      tags: ['base']
+
+    - role: monitoring
+      tags: ['monitoring', 'node_exporter']
+      vars:
+        monitoring_install_node_exporter: true
+
+
+- name: Add target nodes to existing etcd cluster when target is an etcd member
+  hosts: add_etcd_target_nodes
+  gather_facts: false
+  become: true
+  serial: 1
+
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+    etcd_protocol: "{{ 'https' if etcd_enable_tls else 'http' }}"
+    target_node_ip: "{{ node_ip | default(ansible_host) }}"
+    target_peer_url: "{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_peer_port }}"
+    etcd_seed_node_runtime: "{{ hostvars['localhost'].etcd_seed_node_runtime }}"
+    etcd_seed_ip: "{{ hostvars[etcd_seed_node_runtime].node_ip | default(hostvars[etcd_seed_node_runtime].ansible_host) }}"
+    etcd_seed_endpoint: "{{ etcd_protocol }}://{{ etcd_seed_ip }}:{{ etcd_client_port }}"
+
+  tasks:
+    - name: Stop and clean target etcd data
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        echo "Running on: $(hostname -f 2>/dev/null || hostname)"
+        echo "Target etcd member: {{ inventory_hostname }}"
+        echo "Target peer URL: {{ target_peer_url }}"
+        echo "Seed endpoint: {{ etcd_seed_endpoint }}"
+
+        if ! command -v etcd >/dev/null 2>&1; then
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y etcd-server etcd-client
+        fi
+
+        systemctl stop etcd || true
+
+        rm -rf "{{ etcd_data_dir }}"/*
+        mkdir -p "{{ etcd_data_dir }}"
+        chown -R etcd:etcd "{{ etcd_data_dir }}"
+        chmod 700 "{{ etcd_data_dir }}"
+
+        echo "TARGET_ETCD_CLEANED=1"
+        '
+      register: target_etcd_clean_result
+      changed_when: "'TARGET_ETCD_CLEANED=1' in target_etcd_clean_result.stdout"
+
+    - name: Add or repair etcd member from target node
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        SEED_ENDPOINT="{{ etcd_seed_endpoint }}"
+        TARGET_NAME="{{ inventory_hostname }}"
+        TARGET_PEER="{{ target_peer_url }}"
+        FORCE_READD="{{ force_readd_etcd_member | default(false) | bool | lower }}"
+
+        echo "Checking etcd seed health: ${SEED_ENDPOINT}"
+        ETCDCTL_API=3 etcdctl --endpoints="${SEED_ENDPOINT}" endpoint health
+
+        echo
+        echo "Current etcd members before add/repair:"
+        ETCDCTL_API=3 etcdctl --endpoints="${SEED_ENDPOINT}" member list -w table
+
+        MEMBER_ID="$(
+          ETCDCTL_API=3 etcdctl --endpoints="${SEED_ENDPOINT}" member list \
+          | awk -F", " -v n="${TARGET_NAME}" -v p="${TARGET_PEER}" '"'"'
+              {
+                name=$3
+                peer=$4
+                gsub(/^ +| +$/, "", name)
+                gsub(/^ +| +$/, "", peer)
+                if (name == n || peer == p) print $1
+              }
+            '"'"' \
+          | head -n 1
+        )"
+
+        if [ -n "${MEMBER_ID}" ] && [ "${FORCE_READD}" = "true" ]; then
+          echo "Removing existing/stale etcd member ${TARGET_NAME} with ID ${MEMBER_ID}"
+          ETCDCTL_API=3 etcdctl --endpoints="${SEED_ENDPOINT}" member remove "${MEMBER_ID}"
+          MEMBER_ID=""
+        fi
+
+        if [ -z "${MEMBER_ID}" ]; then
+          echo "Adding ${TARGET_NAME} to existing etcd cluster"
+          ADD_OUTPUT="$(
+            ETCDCTL_API=3 etcdctl \
+              --endpoints="${SEED_ENDPOINT}" \
+              member add "${TARGET_NAME}" \
+              --peer-urls="${TARGET_PEER}"
+          )"
+          echo "${ADD_OUTPUT}"
+
+          INITIAL_CLUSTER="$(
+            printf "%s\n" "${ADD_OUTPUT}" \
+            | awk -F= "/ETCD_INITIAL_CLUSTER=/ {gsub(/\\\"/, \"\", \$2); print \$2}"
+          )"
+        else
+          echo "Member ${TARGET_NAME} already exists with ID ${MEMBER_ID}; not adding again."
+
+          INITIAL_CLUSTER="$(
+            ETCDCTL_API=3 etcdctl --endpoints="${SEED_ENDPOINT}" member list \
+            | awk -F", " -v n="${TARGET_NAME}" -v p="${TARGET_PEER}" '"'"'
+                {
+                  name=$3
+                  peer=$4
+                  gsub(/^ +| +$/, "", name)
+                  gsub(/^ +| +$/, "", peer)
+                  if (peer == p || name == "") name=n
+                  if (name != "" && peer != "") print name"="peer
+                }
+              '"'"' \
+            | paste -sd, -
+          )"
+        fi
+
+        if [ -z "${INITIAL_CLUSTER}" ]; then
+          echo "Could not determine ETCD_INITIAL_CLUSTER" >&2
+          exit 1
+        fi
+
+        echo
+        echo "Using ETCD_INITIAL_CLUSTER=${INITIAL_CLUSTER}"
+
+        : > /etc/default/etcd
+        printf "%s\n" "ETCD_NAME=\"${TARGET_NAME}\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_DATA_DIR=\"{{ etcd_data_dir }}\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_INITIAL_CLUSTER_TOKEN=\"{{ etcd_initial_cluster_token }}\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_INITIAL_CLUSTER_STATE=\"existing\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_INITIAL_CLUSTER=\"${INITIAL_CLUSTER}\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_LISTEN_CLIENT_URLS=\"{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_client_port }},http://127.0.0.1:{{ etcd_client_port }}\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_ADVERTISE_CLIENT_URLS=\"{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_client_port }}\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_LISTEN_PEER_URLS=\"{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_peer_port }}\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_INITIAL_ADVERTISE_PEER_URLS=\"{{ etcd_protocol }}://{{ target_node_ip }}:{{ etcd_peer_port }}\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_ENABLE_V2=\"false\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_AUTO_COMPACTION_MODE=\"periodic\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_AUTO_COMPACTION_RETENTION=\"1h\"" >> /etc/default/etcd
+        printf "%s\n" "ETCD_QUOTA_BACKEND_BYTES=\"8589934592\"" >> /etc/default/etcd
+
+        chown root:root /etc/default/etcd
+        chmod 0644 /etc/default/etcd
+
+        echo
+        echo "Written /etc/default/etcd:"
+        cat /etc/default/etcd
+        '
+      register: etcd_member_add_result
+      changed_when: true
+
+    - name: Show etcd add/repair result
+      ansible.builtin.debug:
+        var: etcd_member_add_result.stdout_lines
+
+    - name: Start target etcd and wait for health
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        systemctl daemon-reload
+        systemctl enable etcd
+        systemctl restart etcd
+
+        echo "Waiting for local etcd port {{ target_node_ip }}:{{ etcd_client_port }}"
+
+        for i in $(seq 1 90); do
+          if timeout 2 bash -lc "</dev/tcp/{{ target_node_ip }}/{{ etcd_client_port }}" 2>/dev/null; then
+            echo "ETCD_PORT_OK=1"
+            break
+          fi
+          sleep 2
+        done
+
+        ETCDCTL_API=3 etcdctl \
+          --endpoints=http://127.0.0.1:{{ etcd_client_port }} \
+          endpoint health
+
+        echo
+        echo "Members after starting {{ inventory_hostname }}:"
+        ETCDCTL_API=3 etcdctl \
+          --endpoints=http://127.0.0.1:{{ etcd_client_port }} \
+          member list -w table
+        '
+      register: target_etcd_start_result
+      changed_when: true
+
+    - name: Show target etcd start result
+      ansible.builtin.debug:
+        var: target_etcd_start_result.stdout_lines
+
+
+- name: Apply live Patroni pg_hba for all current inventory nodes
+  hosts: "{{ hostvars['localhost'].patroni_ctl_node_runtime }}"
+  gather_facts: false
+  become: true
+
+  vars:
+    patroni_command_timeout: 45
+
+    pg_replication_hosts_dynamic: >-
+      {{
+        groups.get('postgres_nodes', [])
+        | map('extract', hostvars, 'node_ip')
+        | list
+        | unique
+        | list
+      }}
+
+    pg_client_hosts_dynamic: >-
+      {{
+        (
+          (groups.get('postgres_nodes', []) | map('extract', hostvars, 'node_ip') | list)
+          +
+          (groups.get('lb_nodes', []) | map('extract', hostvars, 'node_ip') | list)
+          +
+          [keepalived_virtual_ip]
+        )
+        | unique
+        | list
+      }}
+
+    pg_replication_cidrs_dynamic: "{{ pg_replication_hosts_dynamic | map('regex_replace', '$', '/32') | list }}"
+    pg_client_cidrs_dynamic: "{{ pg_client_hosts_dynamic | map('regex_replace', '$', '/32') | list }}"
+
+    pg_client_cidrs_final: >-
+      {{
+        (
+          pg_client_cidrs_dynamic
+          +
+          (extra_pg_hba_client_cidrs | default([]))
+        )
+        | unique
+        | list
+      }}
+
+  tasks:
+    - name: Build dynamic pg_hba lines
+      ansible.builtin.set_fact:
+        pg_hba_lines: >-
+          {{
+            [
+              'local   all             postgres                                peer',
+              'local   all             all                                     peer',
+              'host    all             all             127.0.0.1/32            scram-sha-256',
+              'host    replication     ' ~ pg_replication_user ~ '       127.0.0.1/32            scram-sha-256'
+            ]
+          }}
+
+    - name: Add replication pg_hba lines
+      ansible.builtin.set_fact:
+        pg_hba_lines: "{{ pg_hba_lines + ['host    replication     ' ~ pg_replication_user ~ '       ' ~ item ~ '       scram-sha-256'] }}"
+      loop: "{{ pg_replication_cidrs_dynamic }}"
+
+    - name: Add client pg_hba lines
+      ansible.builtin.set_fact:
+        pg_hba_lines: "{{ pg_hba_lines + ['host    all             all             ' ~ item ~ '       scram-sha-256'] }}"
+      loop: "{{ pg_client_cidrs_final }}"
+
+    - name: Apply pg_hba in live Patroni DCS
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        export EDITOR=true
+        export VISUAL=true
+        export PAGER=cat
+
+        PATRONICTL="{{ patroni_venv_path | default("/opt/patroni/venv") }}/bin/patronictl"
+
+        if [ ! -x "$PATRONICTL" ]; then
+          PATRONICTL="$(command -v patronictl 2>/dev/null || true)"
+        fi
+
+        if [ -z "$PATRONICTL" ]; then
+          PATRONICTL="$(find /opt /usr/local /usr -path "*/bin/patronictl" -type f -executable 2>/dev/null | head -n 1 || true)"
+        fi
+
+        if [ -z "$PATRONICTL" ] || [ ! -x "$PATRONICTL" ]; then
+          echo "Could not find patronictl on $(hostname -f 2>/dev/null || hostname)" >&2
+          exit 1
+        fi
+
+        PATRONI_CONFIG="/etc/patroni/patronictl.yml"
+        if [ ! -f "$PATRONI_CONFIG" ]; then
+          PATRONI_CONFIG="/etc/patroni/patroni.yml"
+        fi
+
+        : > /tmp/patroni-add-node-pg-hba.yml
+        printf "%s\n" "postgresql:" >> /tmp/patroni-add-node-pg-hba.yml
+        printf "%s\n" "  pg_hba:" >> /tmp/patroni-add-node-pg-hba.yml
+        {% for line in pg_hba_lines %}
+        printf "%s\n" "    - \"{{ line }}\"" >> /tmp/patroni-add-node-pg-hba.yml
+        {% endfor %}
+
+        echo "Applying live Patroni pg_hba from $(hostname -f 2>/dev/null || hostname)"
+        cat /tmp/patroni-add-node-pg-hba.yml
+        echo
+
+        timeout {{ patroni_command_timeout }}s "$PATRONICTL" \
+          -c "$PATRONI_CONFIG" \
+          edit-config \
+          --force \
+          --apply /tmp/patroni-add-node-pg-hba.yml \
+          {{ patroni_scope }} \
+          </dev/null
+
+        timeout {{ patroni_command_timeout }}s "$PATRONICTL" \
+          -c "$PATRONI_CONFIG" \
+          reload \
+          --force \
+          {{ patroni_scope }} \
+          </dev/null || true
+
+        echo
+        echo "Current live pg_hba:"
+        timeout {{ patroni_command_timeout }}s "$PATRONICTL" \
+          -c "$PATRONI_CONFIG" \
+          show-config \
+          </dev/null \
+          | sed -n "/pg_hba:/,/^[^ ]/p" || true
+        '
+      register: live_pg_hba_result
+      changed_when: true
+
+    - name: Show live pg_hba result
+      ansible.builtin.debug:
+        var: live_pg_hba_result.stdout_lines
+
+
+- name: Optionally clean target PostgreSQL data before joining
+  hosts: add_pg_target_nodes
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Wipe stale target PostgreSQL data when explicitly requested
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        echo "Wiping PostgreSQL data on $(hostname -f 2>/dev/null || hostname)"
+
+        systemctl stop patroni || true
+        systemctl stop postgresql || true
+
+        rm -rf "{{ pg_data_dir }}"
+        rm -f /var/lib/postgresql/.pgpass_patroni
+        rm -rf /var/log/patroni/*
+
+        mkdir -p "$(dirname "{{ pg_data_dir }}")"
+        chown -R postgres:postgres /var/lib/postgresql || true
+
+        echo "PG_DATA_WIPED=1"
+        '
+      when: wipe_target_pg_data | default(false) | bool
+      register: wipe_pg_data_result
+      changed_when: "'PG_DATA_WIPED=1' in wipe_pg_data_result.stdout"
+
+
+- name: Deploy Patroni PostgreSQL on target nodes
+  hosts: add_pg_target_nodes
+  gather_facts: true
+  become: true
+
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+
+  roles:
+    - role: patroni
+      tags: ['patroni']
+
+
+- name: Start target Patroni nodes and optionally reinit
+  hosts: add_pg_target_nodes
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Start Patroni on target node
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        systemctl daemon-reload
+        systemctl enable patroni
+        systemctl restart patroni
+
+        echo "Waiting for Patroni REST on {{ node_ip | default(ansible_host) }}:{{ patroni_rest_port }}"
+
+        for i in $(seq 1 90); do
+          code="$(curl -sS -o /dev/null -w "%{http_code}" \
+            --connect-timeout 1 \
+            --max-time 3 \
+            "http://{{ node_ip | default(ansible_host) }}:{{ patroni_rest_port }}/health" || true)"
+
+          if [ "$code" = "200" ] || [ "$code" = "503" ]; then
+            echo "PATRONI_REST_OK=${code}"
+            exit 0
+          fi
+
+          sleep 2
+        done
+
+        echo "PATRONI_REST_OK=0"
+        systemctl status patroni --no-pager || true
+        journalctl -u patroni -n 120 --no-pager || true
+        exit 1
+        '
+      register: patroni_start_result
+      changed_when: true
+
+    - name: Show Patroni start result
+      ansible.builtin.debug:
+        var: patroni_start_result.stdout_lines
+
+    - name: Reinit target from current cluster when explicitly requested
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        PATRONICTL="{{ patroni_venv_path | default("/opt/patroni/venv") }}/bin/patronictl"
+
+        "$PATRONICTL" \
+          -c /etc/patroni/patronictl.yml \
+          reinit {{ patroni_scope }} {{ inventory_hostname }} --force
+        '
+      when: force_target_reinit | default(false) | bool
+      register: target_reinit_result
+      changed_when: true
+
+    - name: Show target reinit result
+      ansible.builtin.debug:
+        var: target_reinit_result.stdout_lines
+      when: force_target_reinit | default(false) | bool
+
+
+- name: Show final Patroni cluster status
+  hosts: "{{ hostvars['localhost'].patroni_ctl_node_runtime }}"
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Patroni cluster list
+      ansible.builtin.raw: |
+        /bin/bash -lc '
+        set -eu
+
+        PATRONICTL="{{ patroni_venv_path | default("/opt/patroni/venv") }}/bin/patronictl"
+
+        "$PATRONICTL" \
+          -c /etc/patroni/patronictl.yml \
+          list
+        '
+      register: patroni_list_result
+      changed_when: false
+
+    - name: Show Patroni cluster list
+      ansible.builtin.debug:
+        var: patroni_list_result.stdout_lines

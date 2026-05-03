@@ -1,0 +1,39 @@
+---
+- name: Install node_exporter
+  ansible.builtin.apt:
+    name: prometheus-node-exporter
+    state: present
+    update_cache: true
+  when: monitoring_install_node_exporter | default(false) | bool
+
+- name: Enable node_exporter
+  ansible.builtin.systemd:
+    name: prometheus-node-exporter
+    enabled: true
+    state: started
+  when: monitoring_install_node_exporter | default(false) | bool
+
+- name: Install postgres_exporter
+  ansible.builtin.apt:
+    name: prometheus-postgres-exporter
+    state: present
+    update_cache: true
+  when: monitoring_install_postgres_exporter | default(false) | bool
+
+- name: Configure postgres_exporter
+  ansible.builtin.template:
+    src: prometheus-postgres-exporter.default.j2
+    dest: /etc/default/prometheus-postgres-exporter
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart postgres_exporter
+  no_log: true
+  when: monitoring_install_postgres_exporter | default(false) | bool
+
+- name: Enable postgres_exporter
+  ansible.builtin.systemd:
+    name: prometheus-postgres-exporter
+    enabled: true
+    state: started
+  when: monitoring_install_postgres_exporter | default(false) | bool

@@ -1,0 +1,126 @@
+---
+- name: Wait for PostgreSQL on primary
+  ansible.builtin.wait_for:
+    host: "127.0.0.1"
+    port: "{{ pg_port }}"
+    timeout: 120
+
+- name: Ensure admin superuser exists
+  community.postgresql.postgresql_user:
+    name: "{{ pg_admin_user }}"
+    password: "{{ pg_admin_password }}"
+    role_attr_flags: "LOGIN,SUPERUSER,CREATEDB,CREATEROLE"
+    login_unix_socket: /var/run/postgresql
+    login_user: postgres
+    state: present
+  become: false
+  become_user: postgres
+  environment:
+    PGOPTIONS: "-c password_encryption={{ pg_password_encryption }}"
+  no_log: true
+
+- name: Ensure app user exists
+  community.postgresql.postgresql_user:
+    name: "{{ pg_app_user }}"
+    password: "{{ pg_app_password }}"
+    role_attr_flags: "LOGIN"
+    login_unix_socket: /var/run/postgresql
+    login_user: postgres
+    state: present
+  become: true
+  become_user: postgres
+  environment:
+    PGOPTIONS: "-c password_encryption={{ pg_password_encryption }}"
+  no_log: true
+
+- name: Ensure devops monitoring user exists
+  community.postgresql.postgresql_user:
+    name: "{{ pg_devops_user }}"
+    password: "{{ pg_devops_password }}"
+    role_attr_flags: "LOGIN"
+    login_unix_socket: /var/run/postgresql
+    login_user: postgres
+    state: present
+  become: true
+  become_user: postgres
+  environment:
+    PGOPTIONS: "-c password_encryption={{ pg_password_encryption }}"
+  no_log: true
+
+- name: Grant pg_monitor to devops
+  community.postgresql.postgresql_membership:
+    group: pg_monitor
+    target_roles:
+      - "{{ pg_devops_user }}"
+    state: present
+    login_unix_socket: /var/run/postgresql
+    login_user: postgres
+  become: true
+  become_user: postgres
+
+- name: Ensure PgBouncer auth user exists
+  community.postgresql.postgresql_user:
+    name: "{{ pgbouncer_auth_user }}"
+    password: "{{ pgbouncer_auth_password }}"
+    role_attr_flags: "LOGIN"
+    login_unix_socket: /var/run/postgresql
+    login_user: postgres
+    state: present
+  become: true
+  become_user: postgres
+  environment:
+    PGOPTIONS: "-c password_encryption={{ pg_password_encryption }}"
+  no_log: true
+
+- name: Ensure app database exists
+  community.postgresql.postgresql_db:
+    name: "{{ pg_app_database }}"
+    owner: "{{ pg_app_user }}"
+    encoding: "{{ pg_databases_encoding }}"
+    lc_collate: "{{ pg_databases_locale }}"
+    lc_ctype: "{{ pg_databases_locale }}"
+    template: template0
+    login_unix_socket: /var/run/postgresql
+    login_user: postgres
+    state: present
+  become: true
+  become_user: postgres
+
+- name: Ensure app schema exists
+  community.postgresql.postgresql_schema:
+    db: "{{ pg_app_database }}"
+    name: "{{ pg_app_schema }}"
+    owner: "{{ pg_app_user }}"
+    login_unix_socket: /var/run/postgresql
+    login_user: postgres
+    state: present
+  become: true
+  become_user: postgres
+
+- name: Install PgBouncer auth_query function
+  community.postgresql.postgresql_query:
+    db: postgres
+    login_unix_socket: /var/run/postgresql
+    login_user: postgres
+    query: |
+      CREATE SCHEMA IF NOT EXISTS pgbouncer;
+      REVOKE ALL ON SCHEMA pgbouncer FROM PUBLIC;
+      GRANT USAGE ON SCHEMA pgbouncer TO {{ pgbouncer_auth_user | quote }};
+
+      CREATE OR REPLACE FUNCTION pgbouncer.user_lookup(in i_username text, out uname text, out phash text)
+      RETURNS record
+      LANGUAGE sql
+      SECURITY DEFINER
+      SET search_path = pg_catalog
+      AS $$
+        SELECT rolname::text, rolpassword::text
+        FROM pg_authid
+        WHERE rolname = i_username
+          AND rolcanlogin
+          AND rolpassword IS NOT NULL;
+      $$;
+
+      REVOKE ALL ON FUNCTION pgbouncer.user_lookup(text) FROM PUBLIC;
+      GRANT EXECUTE ON FUNCTION pgbouncer.user_lookup(text) TO {{ pgbouncer_auth_user | quote }};
+  become: true
+  become_user: postgres

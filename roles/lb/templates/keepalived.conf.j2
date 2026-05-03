@@ -1,0 +1,37 @@
+global_defs {
+  router_id {{ inventory_hostname }}
+  enable_script_security
+  script_user root
+}
+
+vrrp_script chk_pg_lb {
+  script "/usr/local/bin/chk_pg_lb.sh"
+  interval 2
+  fall 2
+  rise 2
+  weight -20
+}
+
+vrrp_instance VI_PG {
+  state BACKUP
+  interface {{ keepalived_interface }}
+  virtual_router_id {{ keepalived_virtual_router_id }}
+  priority {{ 150 - (groups['lb_nodes'].index(inventory_hostname) * 10) }}
+  advert_int 1
+{% if keepalived_nopreempt | bool %}
+  nopreempt
+{% endif %}
+
+  authentication {
+    auth_type PASS
+    auth_pass {{ keepalived_auth_pass }}
+  }
+
+  virtual_ipaddress {
+    {{ keepalived_virtual_ip }}/{{ keepalived_virtual_ip_cidr }} dev {{ keepalived_interface }}
+  }
+
+  track_script {
+    chk_pg_lb
+  }
+}

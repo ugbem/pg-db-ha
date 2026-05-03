@@ -1,0 +1,46 @@
+---
+- name: Install etcd
+  ansible.builtin.apt:
+    name:
+      - etcd-server
+      - etcd-client
+    state: present
+    update_cache: true
+
+- name: Ensure etcd data dir
+  ansible.builtin.file:
+    path: "{{ etcd_data_dir }}"
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: "0700"
+
+- name: Configure etcd
+  ansible.builtin.template:
+    src: etcd.env.j2
+    dest: /etc/default/etcd
+    owner: root
+    group: root
+    mode: "0644"
+    backup: true
+  notify: Restart etcd
+
+# Important:
+# Apply the updated /etc/default/etcd immediately before checking port 2379.
+# Without this, Ansible may wait on node_ip:2379 while etcd is still running
+# with the old/default localhost-only config.
+- name: Flush etcd restart handler before port check
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start etcd
+  ansible.builtin.systemd:
+    name: etcd
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait for etcd local client port on node_ip
+  ansible.builtin.wait_for:
+    host: "{{ node_ip }}"
+    port: "{{ etcd_client_port }}"
+    timeout: 120

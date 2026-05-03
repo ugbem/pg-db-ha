@@ -1,0 +1,10 @@
+scope: {{ patroni_scope }}
+namespace: {{ patroni_namespace }}
+etcd3:
+  protocol: {{ 'https' if etcd_enable_tls else 'http' }}
+  hosts: "{% for h in groups['etcd_nodes'] %}{{ hostvars[h].node_ip }}:{{ etcd_client_port }}{% if not loop.last %},{% endif %}{% endfor %}"
+{% if etcd_enable_tls %}
+  cacert: {{ etcd_ca_file }}
+  cert: {{ etcd_cert_file }}
+  key: {{ etcd_key_file }}
+{% endif %}

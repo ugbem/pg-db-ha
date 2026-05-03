@@ -1,0 +1,79 @@
+---
+- name: Install LB packages
+  ansible.builtin.apt:
+    name:
+      - haproxy
+      - pgbouncer
+      - keepalived
+    state: present
+    update_cache: true
+
+- name: Ensure PgBouncer runtime dir
+  ansible.builtin.file:
+    path: /var/run/pgbouncer
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
+
+- name: Configure HAProxy
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "haproxy -c -f %s"
+    backup: true
+  notify: Restart haproxy
+  no_log: true
+
+- name: Configure PgBouncer
+  ansible.builtin.template:
+    src: pgbouncer.ini.j2
+    dest: /etc/pgbouncer/pgbouncer.ini
+    owner: postgres
+    group: postgres
+    mode: "0640"
+    backup: true
+  notify: Restart pgbouncer
+
+- name: Configure PgBouncer auth userlist
+  ansible.builtin.template:
+    src: userlist.txt.j2
+    dest: /etc/pgbouncer/userlist.txt
+    owner: postgres
+    group: postgres
+    mode: "0600"
+  notify: Restart pgbouncer
+  no_log: true
+
+- name: Install LB health script
+  ansible.builtin.template:
+    src: chk_pg_lb.sh.j2
+    dest: /usr/local/bin/chk_pg_lb.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Configure Keepalived
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    owner: root
+    group: root
+    mode: "0600"
+    backup: true
+  notify: Restart keepalived
+  no_log: true
+
+- name: Enable and start LB services
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop:
+    - haproxy
+    - pgbouncer
+    - keepalived
